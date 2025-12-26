@@ -1,25 +1,38 @@
 \chapter{Технологический раздел}
 
-\section{Выбор языка программирования}
+\section{Выбор языка программирования и среды разработки}
 
-Реализация программного обеспечения выполнена на языке программирования C.
-Выбор данного языка обусловлен тем, что ядро операционной системы Linux
-реализовано на языке C.
+Реализация программного обеспечения выполнена на языке программирования~C.
+Выбор данного языка обусловлен тем, что ядро операционной системы Linux и
+подсистема eBPF реализованы на языке~C, что обеспечивает прямую совместимость
+с внутренними структурами ядра и минимальные накладные расходы при обработке
+событий.
 
-В качестве среды программирования выбран стандартный набор средств разработки
-для операционных систем семейства Linux, включающий компилятор, средства
-сборки и отладки. Использование данных инструментов обеспечивает совместимость
-с исходным кодом ядра, а также упрощает процесс разработки, сборки и
-тестирования программных компонентов системы.
+В качестве среды разработки использован компилятор \texttt{gcc},
+средства сборки \texttt{make}. Применение
+данного набора инструментов обеспечивает корректную сборку компонентов,
+работающих как в пространстве ядра, так и в пользовательском пространстве.
 
 \section{Единый интерфейс взаимодействия компонентов}
 
-Для обмена данными между eBPF-программами, пользовательским приложением и
-модулем ядра используется единый UAPI-заголовок \texttt{netmon\_uapi.h}.
-В данном файле определены структуры данных и константы, используемые всеми
-компонентами системы.
+Для унификации обмена данными между eBPF-программами, пользовательским
+приложением и модулем ядра используется единый UAPI-заголовок
+\texttt{netmon\_uapi.h}. В данном файле определены типы событий и структура,
+используемая для передачи информации о сетевых соединениях.
 
-Реализация структуры мониторинга событий:
+Определение типов событий мониторинга:
+
+\begin{verbatim}
+enum netmon_event_type {
+    NETMON_EVENT_TCP_STATE = 1,
+    NETMON_EVENT_UDP_SEND  = 2,
+    NETMON_EVENT_UDP_RECV  = 3,
+};
+\end{verbatim}
+\label{lst:uapi_enum}
+
+Структура события мониторинга:
+
 \begin{verbatim}
 struct netmon_event {
     __u64 ts;
@@ -38,102 +51,140 @@ struct netmon_event {
     __u32 aux;
 };
 \end{verbatim}
+\label{lst:uapi_struct}
 
-Данная структура используется для передачи информации о сетевых соединениях
-между пространством ядра и пользовательским пространством системы.
 
 \section{Реализация eBPF-программ}
 
 eBPF-программы реализованы в файле \texttt{netmon\_bpf.bpf.c} и предназначены
-для перехвата событий сетевого стека ядра Linux.
+для перехвата событий сетевого стека ядра Linux. Для обеспечения переносимости
+eBPF-кода используется подход CO-RE (Compile Once -- Run Everywhere), основанный
+на использовании заголовка \texttt{vmlinux.h} и макросов \texttt{BPF\_CORE\_READ}.
 
-Для обеспечения переносимости eBPF-кода используется подход CO-RE
-(Compile Once -- Run Everywhere), основанный на применении заголовка
-\texttt{vmlinux.h} и макросов \texttt{BPF\_CORE\_READ}.
+Пример чтения параметров структуры сокета:
 
-Пример чтения параметров сокета:
 \begin{verbatim}
 family = BPF_CORE_READ(sk, __sk_common.skc_family);
 saddr  = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
 daddr  = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+sport  = BPF_CORE_READ(sk, __sk_common.skc_num);
+dport  = BPF_CORE_READ(sk, __sk_common.skc_dport);
 \end{verbatim}
+\label{lst:bpf_core_read}
 
-Для мониторинга TCP-соединений используется tracepoint смены состояния сокета:
+Для мониторинга TCP-соединений используется tracepoint смены состояния сокета
+\texttt{inet\_sock\_set\_state}. Обработчик tracepoint формирует событие
+мониторинга при изменении состояния TCP-сокета:
 
 \begin{verbatim}
 SEC("tracepoint/sock/inet_sock_set_state")
-int tp_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx)
+int tp_inet_sock_set_state(
+    struct trace_event_raw_inet_sock_set_state *ctx)
 {
-    ...
+    struct netmon_event *e;
+
+    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e)
+        return 0;
+
+    e->ts    = bpf_ktime_get_ns();
+    e->pid   = bpf_get_current_pid_tgid() >> 32;
+    e->proto = IPPROTO_TCP;
+    e->type  = NETMON_EVENT_TCP_STATE;
+    e->aux   = ctx->newstate;
+
+    bpf_ringbuf_submit(e, 0);
+    return 0;
 }
 \end{verbatim}
+\label{lst:bpf_tcp}
 
-Для регистрации активности протокола UDP используется механизм динамической
-трассировки ядра Linux kprobes, к которому eBPF-программа подключается для
-перехвата вызовов функций сетевого стека. В частности, осуществляется привязка
-eBPF-программы к функции \texttt{udp\_sendmsg()}:
+Для мониторинга активности протокола UDP применяется механизм динамической
+трассировки ядра Linux с использованием kprobes. eBPF-программа привязывается
+к функции \texttt{udp\_sendmsg}, что позволяет фиксировать факт отправки
+UDP-датаграмм:
 
 \begin{verbatim}
 SEC("kprobe/udp_sendmsg")
 int kprobe_udp_sendmsg(struct pt_regs *ctx)
 {
-    ...
+    struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
+    struct netmon_event *e;
+
+    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e)
+        return 0;
+
+    e->ts    = bpf_ktime_get_ns();
+    e->pid   = bpf_get_current_pid_tgid() >> 32;
+    e->proto = IPPROTO_UDP;
+    e->type  = NETMON_EVENT_UDP_SEND;
+
+    bpf_ringbuf_submit(e, 0);
+    return 0;
 }
 \end{verbatim}
+\label{lst:bpf_udp}
 
 \section{Передача событий в пользовательское пространство}
 
-Передача событий из eBPF-программ осуществляется с использованием кольцевого
-буфера типа \texttt{BPF\_MAP\_TYPE\_RINGBUF}.
+Передача событий из eBPF-программ в пользовательское пространство осуществляется
+с использованием кольцевого буфера типа \texttt{BPF\_MAP\_TYPE\_RINGBUF}. Данный
+механизм обеспечивает асинхронную передачу данных без активного опроса.
 
-Пример формирования и отправки события:
+Формирование и отправка события:
+
 \begin{verbatim}
 e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 if (!e)
     return 0;
 
-/* заполнение структуры события */
 
 bpf_ringbuf_submit(e, 0);
 \end{verbatim}
-
-Использование ring buffer позволяет избежать активного опроса и обеспечивает
-высокую производительность передачи данных.
+\label{lst:ringbuf_send}
 
 \section{Пользовательское приложение}
 
-Пользовательское приложение \texttt{netmond} реализовано на языке C и выполняет
-функции загрузки eBPF-программ, получения событий и передачи их в модуль ядра.
+Пользовательское приложение \texttt{netmond} реализовано на языке~C и выполняет
+загрузку eBPF-программ, обработку событий и передачу информации в модуль ядра.
 
-Повышение лимита блокировки памяти:
+Перед загрузкой eBPF-программ производится увеличение лимита блокировки памяти,
+что необходимо для корректной работы подсистемы eBPF:
+
 \begin{verbatim}
 struct rlimit r = { RLIM_INFINITY, RLIM_INFINITY };
 setrlimit(RLIMIT_MEMLOCK, &r);
 \end{verbatim}
+\label{lst:memlock}
 
-Загрузка и прикрепление eBPF-программ с использованием skeleton:
+Загрузка и прикрепление eBPF-программ осуществляется с использованием
+libbpf-skeleton:
+
 \begin{verbatim}
 struct netmon_bpf *skel = netmon_bpf__open();
 netmon_bpf__load(skel);
 netmon_bpf__attach(skel);
 \end{verbatim}
+\label{lst:skel}
 
-Создание ring buffer:
+Основной цикл обработки событий реализован с использованием polling кольцевого
+буфера:
+
 \begin{verbatim}
-rb = ring_buffer__new(
-    bpf_map__fd(skel->maps.events),
-    handle_event,
-    NULL,
-    NULL
-);
+while (!exiting) {
+    ring_buffer__poll(rb, 100);
+}
 \end{verbatim}
+\label{lst:poll}
 
 \section{Реализация модуля ядра Linux}
 
 Модуль ядра реализован в файле \texttt{netmon\_kmod.c} и предназначен для хранения
-состояния соединений и предоставления интерфейсов доступа.
+состояния соединений и агрегации событий мониторинга.
 
-Приём событий через generic netlink:
+Приём событий осуществляется через механизм generic netlink:
+
 \begin{verbatim}
 static int netmon_cmd_event(struct sk_buff *skb,
                             struct genl_info *info)
@@ -141,22 +192,34 @@ static int netmon_cmd_event(struct sk_buff *skb,
     ...
 }
 \end{verbatim}
+\label{lst:genl}
 
-Хранение соединений осуществляется в хэш-таблице на основе \texttt{rhashtable}.
-Обновление записей реализовано по принципу upsert.
+Хранение информации о соединениях реализовано с использованием хэш-таблицы
+\texttt{rhashtable}. Обновление записей производится по принципу upsert, что
+позволяет эффективно обрабатывать как новые, так и существующие соединения:
+
+\begin{verbatim}
+entry = rhashtable_lookup_fast(&tbl, &key, params);
+if (!entry) {
+    entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+    rhashtable_insert_fast(&tbl, &entry->node, params);
+} else {
+    entry->last_seen = jiffies;
+}
+\end{verbatim}
+\label{lst:rhashtable}
 
 \section{Экспорт данных через sysfs}
 
-Для предоставления информации пользователю создаётся каталог
-\texttt{/sys/kernel/netmon}.
+Для предоставления агрегированной информации пользователю модулем ядра
+создаётся каталог \texttt{/sys/kernel/netmon}. Доступ к статистике осуществляется
+через стандартные интерфейсы файловой системы sysfs.
 
-Пример чтения статистики:
+Пример вывода статистических данных представлен ниже:
+
 \begin{verbatim}
 connections: 128
 new: 512
 updates: 2048
 drops: 0
 \end{verbatim}
-
-Доступ к данным осуществляется стандартными средствами файловой системы,
-без использования специализированных утилит.
